@@ -206,6 +206,13 @@
   .merc-avisos { margin-bottom: 12px; padding: 10px 12px; border-radius: 6px; background: #5a4a1a; color: #ffe699; font-size: 13px; }
   .form-merc { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
   .form-adelanto option:disabled { color: #888; }
+  .merc-detalle { margin-top: 12px; background: var(--bg-2); border: 1px solid #3f3f3f; border-radius: 8px; padding: 10px 14px; }
+  .merc-detalle summary { cursor: pointer; font-weight: 700; }
+  .merc-detalle p { color: var(--fg-dim); font-size: 12.5px; margin: 6px 0 8px; }
+  .merc-detalle table td, .merc-detalle table th { padding: 5px 8px; font-size: 12.5px; }
+  .merc-detalle tr.sin-desc td { color: #ffcf8a; }
+  .merc-detalle tr.cambiado td:first-child::before { content: "✎ "; color: var(--accent); }
+  .merc-detalle input[type=checkbox] { width: 17px; height: 17px; cursor: pointer; }
   .merc-pendientes { margin-top: 14px; background: var(--bg-2); border: 1px solid #3f3f3f; border-radius: 8px; padding: 10px 14px; }
   .merc-pendientes summary { cursor: pointer; font-weight: 700; }
   .merc-pendientes ul { margin: 8px 0 4px; padding-left: 18px; font-size: 13px; }
@@ -352,6 +359,7 @@
             <button class="boton-flujo principal" id="btn-restar-merc">➖ Restar mercadería</button>
             <div id="merc-info"></div>
           </div>
+          <details class="merc-detalle" id="merc-detalle" style="display:none"></details>
           <div class="tabla-adelantos"><div class="tabla-scroll"><table>
             <thead><tr><th>Empleado</th><th class="num">Sueldo</th><th class="num">Adelanto</th><th class="num">Mercadería</th><th class="num">A cobrar</th><th></th></tr></thead>
             <tbody id="merc-filas"></tbody>
@@ -700,6 +708,70 @@ function guardarMerc(m) {
   catch (e) { mercGuardadoOk = false; }
 }
 
+// --- Descuento por producto: el archivo trae una sugerencia (25% según rubro) y la persona puede
+//     corregirla. La corrección se recuerda por producto, para todas las cuentas y los meses siguientes.
+const CLAVE_DESC = "brie.mercaderia.descuentos.v1";
+let descMemoria = {};
+function leerOverrides() {
+  try { return JSON.parse(localStorage.getItem(CLAVE_DESC) || "{}"); } catch (e) { return descMemoria; }
+}
+function guardarOverrides(o) {
+  descMemoria = o;
+  try { localStorage.setItem(CLAVE_DESC, JSON.stringify(o)); } catch (e) {}
+}
+const lineaConDescuento = (l, ov) => (l.descripcion in ov ? ov[l.descripcion] : l.descuento);
+function aDescontarLinea(l, d, ov) {
+  if (l.fijo) return l.con_desc;                                   // archivo con descuentos ya cargados
+  const pct = d.descuento_auto || 0.25;
+  return Math.round((l.subtotal - (lineaConDescuento(l, ov) ? Math.round(l.subtotal * pct * 100) / 100 : 0)) * 100) / 100;
+}
+// Recalcula el total de cada cuenta y actualiza lo ya aplicado
+function recalcularMerc(m) {
+  if (!m) return;
+  const ov = leerOverrides();
+  let total = 0;
+  for (const c of m.datos.empleados) {
+    if (c.lineas && c.lineas.length) {
+      c.total = Math.round(c.lineas.reduce((a, l) => a + aDescontarLinea(l, m.datos, ov), 0) * 100) / 100;
+      c.descuento = Math.round((c.original - c.total) * 100) / 100;
+    }
+    total += c.total;
+    if (m.aplicados[c.codigo]) m.aplicados[c.codigo].monto = c.total;
+  }
+  m.datos.total = Math.round(total * 100) / 100;
+  for (const ap of Object.values(flujo.mercaderia)) {
+    const c = m.datos.empleados.find(x => x.codigo === ap.codigo);
+    if (c) ap.monto = c.total;
+  }
+  guardarMerc(m);
+}
+
+function dibujarDetalleMerc(cuenta) {
+  const caja = $("merc-detalle");
+  if (!cuenta || !cuenta.lineas || !cuenta.lineas.length) { caja.style.display = "none"; return; }
+  const m = leerMerc(), ov = leerOverrides(), d = m.datos;
+  const abierto = caja.open && caja.dataset.codigo === cuenta.codigo;
+  caja.dataset.codigo = cuenta.codigo;
+  caja.style.display = "block";
+  const editable = cuenta.lineas.some(l => !l.fijo);
+  caja.innerHTML = `<summary>Detalle de ${esc(cuenta.nombre)}: ${cuenta.lineas.length} productos · ` +
+    `${pesos(cuenta.original)} − descuento ${pesos(cuenta.descuento)} = <b>${pesos(cuenta.total)}</b></summary>` +
+    (editable ? `<p>✔ = lleva ${Math.round((d.descuento_auto || 0.25) * 100)}% de descuento. Si un producto está mal, tildalo o destildalo: ` +
+      `se recuerda para ese producto en todas las cuentas y los próximos meses.</p>`
+      : `<p>Este archivo ya trae los descuentos cargados: se usan tal cual.</p>`) +
+    `<div class="tabla-scroll"><table><thead><tr><th>Fecha</th><th>Producto</th><th>Rubro</th><th class="num">SubTotal</th>` +
+    `<th>Desc.</th><th class="num">A descontar</th></tr></thead><tbody>` +
+    cuenta.lineas.map((l, i) => {
+      const con = l.fijo ? l.descuento : lineaConDescuento(l, ov);
+      const cambiado = !l.fijo && l.descripcion in ov && ov[l.descripcion] !== l.descuento;
+      return `<tr class="${con ? "" : "sin-desc"}${cambiado ? " cambiado" : ""}"><td>${esc(l.fecha)}</td><td>${esc(l.descripcion)}</td>` +
+        `<td>${esc(l.rubro)}</td><td class="num">${pesos(l.subtotal)}</td>` +
+        `<td>${l.fijo ? (con ? "✔" : "—") : `<input type="checkbox" data-linea="${i}"${con ? " checked" : ""} title="Lleva descuento">`}</td>` +
+        `<td class="num">${pesos(aDescontarLinea(l, d, ov))}</td></tr>`;
+    }).join("") + `</tbody></table></div>`;
+  caja.open = abierto;
+}
+
 // --- Coincidencia de nombres entre el reloj ("Matias Lopez") y el archivo ("LOPEZ MATIAS EZEQUIEL")
 const normalizar = (t) => String(t).normalize("NFD").replace(/[̀-ͯ]/g, "")
   .toUpperCase().replace(/[^A-Z\s]/g, " ").split(/\s+/).filter(x => x.length > 1);
@@ -761,6 +833,7 @@ async function cargarArchivoMerc(file) {
     if (cuenta) ap.monto = cuenta.total;
   }
   guardarMerc({ archivo: file.name, cargado: new Date().toISOString(), datos: datosMerc, aplicados });
+  recalcularMerc(leerMerc());
   if (!anterior || anterior.datos.periodo !== datosMerc.periodo) {
     for (const id of Object.keys(flujo.mercaderia)) delete flujo.mercaderia[id];
   }
@@ -783,7 +856,12 @@ function dibujarArchivoMerc(m) {
   caja.innerHTML = `<div class="detalle">📦 <b>Mercadería ${esc(d.periodo)}</b> · ${d.empleados.length} cuentas · total a descontar <b>${pesos(d.total)}</b>
       <small>${esc(m.archivo)} · cargado el ${new Date(m.cargado).toLocaleDateString("es-AR")} · aplicadas ${usadas} de ${d.empleados.length} (sumando todas las sucursales)
       ${mercGuardadoOk ? "" : " · ⚠ este navegador no deja guardar: se pierde al cerrar la página"}</small></div>
-    <label class="boton-flujo" for="merc-input">🔄 Cambiar archivo</label>`;
+    <label class="boton-flujo" for="merc-input">🔄 Cambiar archivo</label>
+    <div class="detalle" style="flex-basis:100%"><small>${d.con_descuento
+      ? "Este archivo ya trae los descuentos cargados (SubTotal c/Desc.)."
+      : `Descuento automático del ${Math.round((d.descuento_auto || 0.25) * 100)}% según rubro: sin descuento bebidas, cigarrillos y vapers, ` +
+        `producción propia BRIE, verdulería y carnicería La Esperanza. Sin descuento sería ${pesos(d.original)}. ` +
+        `Revisá el detalle de cada cuenta antes de restarla.`}</small></div>`;
 }
 
 function infoMerc(texto, clase = "") { $("merc-info").className = clase; $("merc-info").innerHTML = texto; }
@@ -855,6 +933,7 @@ function mostrarInfoMerc(sugerida) {
   const emp = flujo.liquidacion.empleados.find(x => x.id === $("merc-empleado").value);
   const cuenta = m.datos.empleados.find(c => c.codigo === $("merc-cuenta").value);
   const ya = emp && flujo.mercaderia[emp.id];
+  dibujarDetalleMerc(ya ? m.datos.empleados.find(c => c.codigo === ya.codigo) : cuenta);
   $("merc-cuenta").disabled = !emp || !!ya;
   $("btn-restar-merc").disabled = !emp || !!ya || !cuenta;
   if (!emp) return infoMerc("Elegí el empleado y después su cuenta en el archivo de mercadería. No hace falta que todos tengan.");
@@ -918,6 +997,21 @@ function descargarFinal() {
   } catch (e) { infoMerc("No se pudo generar el Excel: " + e.message, "error"); }
 }
 
+$("merc-detalle").addEventListener("change", (ev) => {
+  const cb = ev.target.closest("input[data-linea]");
+  if (!cb) return;
+  const m = leerMerc();
+  const cuenta = m.datos.empleados.find(c => c.codigo === $("merc-detalle").dataset.codigo);
+  const l = cuenta && cuenta.lineas[Number(cb.dataset.linea)];
+  if (!l) return;
+  const ov = leerOverrides();
+  if (cb.checked === l.descuento) delete ov[l.descripcion]; else ov[l.descripcion] = cb.checked;
+  guardarOverrides(ov);
+  recalcularMerc(m);
+  const abierto = true;
+  mostrarPasoFlujo("mercaderia");
+  $("merc-detalle").open = abierto;
+});
 $("merc-input").addEventListener("change", (e) => { if (e.target.files[0]) cargarArchivoMerc(e.target.files[0]); e.target.value = ""; });
 $("merc-empleado").addEventListener("change", dibujarCuentas);
 $("merc-cuenta").addEventListener("change", () => mostrarInfoMerc(null));
