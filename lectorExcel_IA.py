@@ -36,8 +36,11 @@ COLUMNAS_TABLA = {
     "nombre": ("first name", "nombre"),
     "apellido": ("last name", "apellido"),
     "fecha": ("date", "fecha"),
-    "hora": ("time", "hora"),
+    "hora": ("time", "hora", "tiempo"),
 }
+# Si no aparece la fila de títulos, se asume el orden del reporte:
+# Nombre, Apellido, ID, Departamento, Fecha, Hora
+COLUMNAS_POR_DEFECTO = {"nombre": 0, "apellido": 1, "id": 2, "fecha": 4, "hora": 5}
 
 
 def _filas_crudas(ruta):
@@ -59,8 +62,13 @@ def _filas_crudas(ruta):
 
 
 def _buscar_cabecera(filas):
-    """Si el archivo es una tabla con columnas (formato nuevo), devuelve (fila_cabecera, {campo: columna})."""
-    for n, fila in enumerate(filas[:30]):
+    """
+    Si el archivo es una tabla con columnas (formato nuevo), devuelve (fila_cabecera, {campo: columna}).
+    La fila de títulos puede estar en cualquier lugar (el reporte a veces sale ordenado y queda en el medio).
+    Si no hay títulos pero las filas tienen la forma Nombre, Apellido, ID, Depto, AAAA-MM-DD, HH:MM,
+    devuelve (-1, COLUMNAS_POR_DEFECTO).
+    """
+    for n, fila in enumerate(filas):
         celdas = [c.strip().lower() for c in fila]
         cols = {}
         for campo, nombres in COLUMNAS_TABLA.items():
@@ -70,6 +78,10 @@ def _buscar_cabecera(filas):
                     break
         if {"id", "fecha", "hora"} <= cols.keys():
             return n, cols
+    patron = sum(1 for f in filas if len(f) >= 6 and re.match(r"\d{4}-\d{2}-\d{2}", f[4].strip())
+                 and re.match(r"\d{1,2}:\d{2}", f[5].strip()))
+    if patron and patron >= len([f for f in filas if any(c.strip() for c in f)]) / 2:
+        return -1, dict(COLUMNAS_POR_DEFECTO)
     return None, None
 
 
@@ -92,9 +104,12 @@ def leer_lineas(ruta):
         return [" ".join(c for c in fila if c) for fila in filas]
 
     registros = []
-    for n, fila in enumerate(filas[cab + 1:], start=cab + 2):
-        if not any(c.strip() for c in fila):
-            continue
+    necesarias = max(cols.values()) + 1
+    for n, fila in enumerate(filas, start=1):
+        if n == cab + 1 or not any(c.strip() for c in fila):
+            continue                     # fila de títulos o vacía
+        if sum(1 for c in fila if c.strip()) < 3 or len(fila) < necesarias:
+            continue                     # encabezados del reporte: "Transacción", "Hora de exportación: ..."
         celda = lambda campo: fila[cols[campo]].strip() if campo in cols and cols[campo] < len(fila) else ""
         try:
             fecha = parsear_fecha(celda("fecha"))
