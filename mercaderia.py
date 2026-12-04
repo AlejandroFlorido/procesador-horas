@@ -19,11 +19,32 @@ import re
 
 from openpyxl import load_workbook
 
-COL_A, COL_B, COL_C, COL_E, COL_G, COL_H, COL_I, COL_J = 0, 1, 2, 4, 6, 7, 8, 9
-
-
 def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _txt(v):
+    return " ".join(str(v).split()).lower() if v is not None else ""
+
+
+# Títulos de columna que se buscan en la fila "Fecha | Articulo | ... | SubTotal" de cada bloque
+TITULOS = {
+    "subtotal": ("subtotal",),
+    "pct": ("% desc.", "% desc", "%desc"),
+    "descuento": ("descuento",),
+    "con_desc": ("subtotal c/desc.", "subtotal c/desc", "subtotal c/ desc.", "subtotal con desc."),
+}
+
+
+def _columnas(fila):
+    """Ubica las columnas a partir de la fila de títulos del bloque."""
+    cols = {}
+    for i, v in enumerate(fila):
+        t = _txt(v)
+        for campo, nombres in TITULOS.items():
+            if t in nombres and campo not in cols:
+                cols[campo] = i
+    return cols
 
 
 def _porcentaje(formula, pct_general):
@@ -37,71 +58,95 @@ def _porcentaje(formula, pct_general):
 
 
 def procesar(ruta):
-    """Devuelve un JSON con el total con descuento de cada empleado del archivo."""
+    """
+    Devuelve un JSON con el total de cada empleado del archivo.
+    Sirve para los dos formatos del reporte:
+      - el que sale del sistema (Fecha, Articulo, Cantidad, SubTotal): se usa el SubTotal tal cual;
+      - el que ya tiene los descuentos cargados (agrega % Desc., Descuento, SubTotal c/Desc.):
+        se usa el SubTotal c/Desc.
+    Las columnas se ubican por sus títulos, así que no importa en qué posición estén.
+    """
     wb_val = load_workbook(ruta, data_only=True)    # valores calculados (si Excel los guardó)
     wb_for = load_workbook(ruta)                    # fórmulas, por si faltan los valores
-    hv, hf = wb_val.worksheets[0], wb_for.worksheets[0]
-    filas_v = list(hv.iter_rows(values_only=True))
-    filas_f = list(hf.iter_rows(values_only=True))
+    filas_v = list(wb_val.worksheets[0].iter_rows(values_only=True))
+    filas_f = list(wb_for.worksheets[0].iter_rows(values_only=True))
 
-    titulo = next((str(c) for c in (filas_v[0] if filas_v else []) if c), "")
+    titulo = next((str(c) for f in filas_v[:3] for c in f if c and "Desde el" in str(c)), "")
     m = re.search(r"Desde el (\S+) Hasta el (\S+)", titulo)
     periodo = f"{m.group(1)} al {m.group(2)}" if m else ""
-    local = str(filas_v[2][0]) if len(filas_v) > 2 and filas_v[2][0] else ""
+    local = next((str(f[0]) for f in filas_v[1:6] if f and f[0] and not str(f[0]).startswith(("Empleado", "Descuento"))), "")
     pct_general = 0.0
     for fila in filas_v[:10]:
-        if fila and str(fila[COL_A] or "").startswith("Descuento aplicado") and _num(fila[COL_C]) is not None:
-            pct_general = _num(fila[COL_C])
+        if fila and str(fila[0] or "").startswith("Descuento aplicado"):
+            pct_general = next((_num(v) for v in fila[1:] if _num(v) is not None), 0.0)
 
-    empleados, actual, avisos, total_general = [], None, [], None
+    empleados, actual, avisos, total_general, cols = [], None, [], None, {}
+    con_descuento = False
 
-    def cerrar(subtotal_fila_v):
+    def total_de_fila(fila):
+        """Valor de SubTotal c/Desc. (o SubTotal) en una fila de totales."""
+        for campo in ("con_desc", "subtotal"):
+            if campo in cols and cols[campo] < len(fila) and _num(fila[cols[campo]]) is not None:
+                return _num(fila[cols[campo]])
+        nums = [_num(v) for v in fila if _num(v) is not None]
+        return nums[-1] if nums else None
+
+    def cerrar(fila_subtotal):
         if not actual:
             return
         calculado = round(sum(actual.pop("_lineas")), 2)
-        guardado = _num(subtotal_fila_v[COL_J]) if subtotal_fila_v else None
+        original = round(actual.pop("_original"), 2)
+        guardado = total_de_fila(fila_subtotal) if fila_subtotal else None
         actual["total"] = round(guardado if guardado is not None else calculado, 2)
-        actual["original"] = round(_num(subtotal_fila_v[COL_G]) if subtotal_fila_v and _num(subtotal_fila_v[COL_G]) is not None
-                                   else actual.pop("_original", 0), 2)
-        actual.pop("_original", None)
-        actual["descuento"] = round(actual["original"] - actual["total"], 2)
+        actual["original"] = original
+        actual["descuento"] = round(original - actual["total"], 2)
         if guardado is not None and abs(guardado - calculado) > 0.05:
-            avisos.append(f"{actual['nombre']}: el subtotal del archivo ({guardado:.2f}) no coincide con la suma de sus líneas ({calculado:.2f}); se usó el del archivo")
+            avisos.append(f"{actual['nombre']}: el subtotal del archivo ({guardado:.2f}) no coincide con la suma "
+                          f"de sus líneas ({calculado:.2f}); se usó el del archivo")
         empleados.append(actual)
 
     for fv, ff in zip(filas_v, filas_f):
-        a = str(fv[COL_A] or "").strip()
-        e = str(fv[COL_E] or "").strip()
-        if a.startswith("Empleado:"):
-            if actual and "_lineas" in actual:   # bloque anterior sin fila "SubTotal Empleado"
-                cerrar(None)
-            actual = {"codigo": str(fv[COL_J] or "").strip(), "nombre": str(fv[COL_B] or "").strip(),
-                      "items": 0, "_lineas": [], "_original": 0.0}
-        elif e.startswith("SubTotal Empleado") and actual and "_lineas" in actual:
+        textos = [_txt(v) for v in fv]
+        if textos and textos[0].startswith("empleado:"):
+            if actual:
+                cerrar(None)            # bloque anterior sin fila "SubTotal Empleado"
+            codigo = next((str(v).strip() for v in fv[1:] if re.fullmatch(r"[A-Z]\d{3,}", str(v or "").strip())), "")
+            nombre = next((str(v).strip() for v in fv[1:] if v and str(v).strip() != codigo), "")
+            actual = {"codigo": codigo or nombre, "nombre": nombre, "items": 0, "_lineas": [], "_original": 0.0}
+        elif "fecha" in textos and "subtotal" in textos:
+            cols = _columnas(fv)
+            con_descuento = con_descuento or "con_desc" in cols
+        elif any(t.startswith("subtotal empleado") for t in textos):
             cerrar(fv)
             actual = None
-        elif e.startswith("Total General"):
-            total_general = _num(fv[COL_J])
-        elif actual and hasattr(fv[COL_B], "year") and _num(fv[COL_G]) is not None:
-            sub = _num(fv[COL_G])
-            con_desc = _num(fv[COL_J])
+        elif any(t.startswith("total general") for t in textos):
+            total_general = total_de_fila(fv)
+        elif actual and len(fv) > 1 and hasattr(fv[1], "year") and "subtotal" in cols:
+            sub = _num(fv[cols["subtotal"]])
+            if sub is None:
+                continue
+            con_desc = _num(fv[cols["con_desc"]]) if "con_desc" in cols else sub
             if con_desc is None:     # sin valor guardado: calcular igual que la fórmula del archivo
-                desc = _num(fv[COL_I])
+                desc = _num(fv[cols["descuento"]]) if "descuento" in cols else None
                 if desc is None:
-                    pct = _porcentaje(ff[COL_H], pct_general) or 0
+                    pct = (_porcentaje(ff[cols["pct"]], pct_general) if "pct" in cols else 0) or 0
                     desc = round(sub * pct, 2)
                 con_desc = sub - desc
             actual["_lineas"].append(con_desc)
             actual["_original"] += sub
             actual["items"] += 1
-    if actual and "_lineas" in actual:
+    if actual:
         cerrar(None)
 
+    if not empleados:
+        raise ValueError("No se encontraron empleados. ¿Es el archivo de Mercadería a Personal?")
     suma = round(sum(x["total"] for x in empleados), 2)
     if total_general is not None and abs(total_general - suma) > 0.05:
         avisos.append(f"La suma por empleado ({suma:.2f}) no coincide con el Total General del archivo ({total_general:.2f})")
-    if not empleados:
-        raise ValueError("No se encontraron empleados. ¿Es el archivo de Mercadería a Personal con descuento?")
+    if not con_descuento:
+        avisos.append("Este archivo no trae columna de descuento (SubTotal c/Desc.): se resta el SubTotal completo "
+                      "de cada empleado, sin descuento.")
 
     return json.dumps({"periodo": periodo, "local": local, "descuento_general": pct_general,
-                       "total": suma, "empleados": empleados, "avisos": avisos}, ensure_ascii=False)
+                       "con_descuento": con_descuento, "total": suma, "empleados": empleados,
+                       "avisos": avisos}, ensure_ascii=False)

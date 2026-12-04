@@ -732,7 +732,7 @@ function recuperarAplicados() {
     if (ap.local.trim().toUpperCase() !== local) continue;
     const emp = flujo.liquidacion.empleados.find(e => e.id === ap.relojId);
     const cuenta = m.datos.empleados.find(c => c.codigo === codigo);
-    if (emp && cuenta && !flujo.mercaderia[emp.id]) flujo.mercaderia[emp.id] = { codigo, nombre: cuenta.nombre, monto: ap.monto };
+    if (emp && cuenta && !flujo.mercaderia[emp.id]) flujo.mercaderia[emp.id] = { codigo, nombre: cuenta.nombre, monto: cuenta.total };
   }
 }
 
@@ -751,7 +751,15 @@ async function cargarArchivoMerc(file) {
   const anterior = leerMerc();
   // Mismo período = archivo corregido: se conservan las cuentas ya aplicadas. Otro período = mes nuevo.
   const aplicados = anterior && anterior.datos.periodo === datosMerc.periodo ? anterior.aplicados : {};
-  for (const c of Object.keys(aplicados)) if (!datosMerc.empleados.some(x => x.codigo === c)) delete aplicados[c];
+  for (const c of Object.keys(aplicados)) {
+    const cuenta = datosMerc.empleados.find(x => x.codigo === c);
+    if (!cuenta) delete aplicados[c];
+    else aplicados[c].monto = cuenta.total;          // archivo corregido: se actualiza el importe
+  }
+  for (const ap of Object.values(flujo.mercaderia)) {
+    const cuenta = datosMerc.empleados.find(x => x.codigo === ap.codigo);
+    if (cuenta) ap.monto = cuenta.total;
+  }
   guardarMerc({ archivo: file.name, cargado: new Date().toISOString(), datos: datosMerc, aplicados });
   if (!anterior || anterior.datos.periodo !== datosMerc.periodo) {
     for (const id of Object.keys(flujo.mercaderia)) delete flujo.mercaderia[id];
