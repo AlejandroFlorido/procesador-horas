@@ -42,10 +42,18 @@ def _empleados(df):
     return salida
 
 
-def cargar(ruta):
-    """Procesa el archivo y devuelve todo en JSON para que la página lo dibuje."""
+def departamentos(ruta):
+    """Departamentos que trae el archivo del reloj (para elegir de qué bar o local es)."""
+    return json.dumps(L.departamentos(L.leer_lineas(ruta)), ensure_ascii=False)
+
+
+def cargar(ruta, departamento=None):
+    """
+    Procesa el archivo y devuelve todo en JSON para que la página lo dibuje.
+    Con departamento, solo toma las fichadas de ese departamento.
+    """
     global _df
-    df, invalidas = L.procesar(L.leer_lineas(ruta))
+    df, invalidas = L.procesar(L.leer_lineas(ruta), departamento or None)
     _df = df
     return json.dumps({
         "empleados": _empleados(df) if not df.empty else [],

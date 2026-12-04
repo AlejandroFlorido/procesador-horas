@@ -100,6 +100,15 @@
   .caja .acciones button { padding: 11px 18px; font-size: 15px; }
   .caja .principal { background: var(--accent); border-color: var(--accent); color: #fff; }
   .caja .principal:hover { background: #3a7bc8; }
+  .deptos { display: none; margin-bottom: 14px; }
+  .deptos.visible { display: block; }
+  .deptos .lista { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .deptos button { text-align: left; padding: 10px 12px; border-radius: 6px; background: var(--bg-2); border: 2px solid #4a4a4a; color: var(--fg); font: 600 15px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  .deptos button small { display: block; color: var(--fg-dim); font-weight: 400; font-size: 12px; }
+  .deptos button:hover { border-color: #6a6a6a; }
+  .deptos button.elegido { border-color: var(--accent); background: #1a2533; }
+  .deptos button.elegido b::after { content: " ✔"; color: var(--accent); }
+  .caja label.etiqueta { display: block; font-size: 13px; font-weight: 700; margin-bottom: 6px; }
   #bar-actual { color: var(--fg); font-weight: 700; }
   /* ---------- Menú ---------- */
   #nav { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; background: var(--bg-2); border-bottom: 1px solid var(--linea); }
@@ -406,6 +415,11 @@
     <h2 id="modal-titulo">¿De qué bar es este archivo?</h2>
     <p id="modal-texto">Escribí el nombre del bar. Con ese nombre se va a descargar el Excel.</p>
     <div class="archivo-elegido" id="modal-archivo"></div>
+    <div class="deptos" id="modal-deptos">
+      <label class="etiqueta">Elegí el bar: solo se procesan sus fichadas y el resto se ignora</label>
+      <div class="lista" id="modal-deptos-lista"></div>
+    </div>
+    <label class="etiqueta" for="nombre-bar" id="modal-nombre-etiqueta">Nombre</label>
     <input type="text" id="nombre-bar" placeholder="Ej: BRIE Centro" autocomplete="off" maxlength="60">
     <div class="error" id="modal-error"></div>
     <div class="acciones">
@@ -420,6 +434,7 @@
 const $ = (id) => document.getElementById(id);
 let py = null, web = null;
 let datos = null, nombreArchivo = "horas", nombreBar = "", archivoPendiente = null;
+let deptosArchivo = [], deptoElegido = "";   // departamentos que trae el archivo del reloj
 let seccion = null;   // "bares" o "brie": a qué negocio pertenece la pantalla actual
 let pantallaActual = null;
 
@@ -462,7 +477,7 @@ async function leerArchivo(file) {
   const ruta = "/tmp/" + file.name.replace(/[^\w.\-]/g, "_");
   try {
     py.FS.writeFile(ruta, new Uint8Array(await file.arrayBuffer()));
-    datos = JSON.parse(web.cargar(ruta));
+    datos = JSON.parse(web.cargar(ruta, deptoElegido || null));
   } catch (e) {
     mostrarAviso("Error al leer el archivo: " + (e.message || e).toString().split("\n").slice(-2).join(" "));
     return;
@@ -532,7 +547,8 @@ function dibujar(lista) {
       </table></div>
     </section>`).join("");
   const s = (k) => lista.reduce((a, e) => a + e[k], 0);
-  $("estado").innerHTML = datos ? `<span id="bar-actual">${esc(nombreBar)}</span> · ${lista.length} empleados · ${s("turnos")} turnos · ${s("extendidos")} extendidos · ` +
+  $("estado").innerHTML = datos ? `<span id="bar-actual">${esc(nombreBar)}</span>` +
+    (deptoElegido && deptosArchivo.length > 1 && normDepto(deptoElegido) !== normDepto(nombreBar) ? ` (departamento ${esc(deptoElegido)})` : "") + ` · ${lista.length} empleados · ${s("turnos")} turnos · ${s("extendidos")} extendidos · ` +
     `${s("sospechosos")} sospechosos · ${s("cortos")} muy cortos · ${s("sin_pareja")} sin pareja · ${s("repetidas")} repetidas ignoradas` : "";
 }
 
@@ -572,36 +588,77 @@ function limpiar() {
 }
 
 // ---------- Ventana: nombre del bar ----------
-function pedirNombreBar(file) {
+const normDepto = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().split(/\s+/).filter(Boolean).join(" ");
+
+async function pedirNombreBar(file) {
   if (!web) return;
   if (!/\.(csv|xlsx)$/i.test(file.name)) { mostrarAviso("Solo se aceptan archivos .csv o .xlsx"); return; }
   archivoPendiente = file;
+  // Ver qué departamentos (bares/locales) trae el archivo
+  deptosArchivo = []; deptoElegido = "";
+  try {
+    const ruta = "/tmp/" + file.name.replace(/[^\w.\-]/g, "_");
+    py.FS.writeFile(ruta, new Uint8Array(await file.arrayBuffer()));
+    deptosArchivo = JSON.parse(web.departamentos(ruta));
+  } catch (e) { deptosArchivo = []; }
+
   const brie = seccion === "brie";
+  const varios = deptosArchivo.length > 1;
   $("modal-titulo").textContent = brie ? "¿De qué local BRIE es este archivo?" : "¿De qué bar es este archivo?";
-  $("modal-texto").textContent = (brie ? "Escribí el nombre del local." : "Escribí el nombre del bar.") +
-    " Con ese nombre se va a descargar el Excel.";
+  $("modal-texto").textContent = varios
+    ? "Este archivo trae fichadas de varios lugares."
+    : (brie ? "Escribí el nombre del local." : "Escribí el nombre del bar.") + " Con ese nombre se va a descargar el Excel.";
+  $("modal-nombre-etiqueta").textContent = varios ? "Nombre con el que se descarga el Excel" : "Nombre";
   $("nombre-bar").placeholder = brie ? "Ej: BRIE Centro" : "Ej: Chale";
   $("modal-archivo").textContent = "Archivo: " + file.name;
   $("modal-error").textContent = "";
   $("nombre-bar").value = "";
+  $("modal-deptos").classList.toggle("visible", varios);
+  $("modal-deptos-lista").innerHTML = deptosArchivo.map((d, i) =>
+    `<button type="button" data-i="${i}"><b>${esc(d.nombre)}</b><small>${d.empleados} empleado${d.empleados === 1 ? "" : "s"} · ${d.marcas} marcas</small></button>`).join("");
+  if (deptosArchivo.length === 1) elegirDepto(0);     // un solo lugar: se elige solo
   $("modal").classList.add("abierto");
-  setTimeout(() => $("nombre-bar").focus(), 50);
+  setTimeout(() => (varios ? $("modal-deptos-lista").querySelector("button") : $("nombre-bar")).focus(), 50);
 }
+
+function elegirDepto(i, desdeNombre = false) {
+  const d = deptosArchivo[i];
+  deptoElegido = d ? d.nombre : "";
+  $("modal-deptos-lista").querySelectorAll("button").forEach(b => b.classList.toggle("elegido", Number(b.dataset.i) === i));
+  // Completa el nombre con el del departamento, salvo que la persona ya haya escrito otro
+  if (d && !desdeNombre && (!$("nombre-bar").value.trim() || $("nombre-bar").dataset.auto === "1")) {
+    $("nombre-bar").value = d.nombre; $("nombre-bar").dataset.auto = "1";
+  }
+  $("modal-error").textContent = "";
+}
+
+// Si escribe el nombre del bar, se marca solo el departamento que coincide
+function nombreEscrito() {
+  $("nombre-bar").dataset.auto = "";
+  const n = normDepto($("nombre-bar").value);
+  if (!n || deptosArchivo.length < 2) return;
+  let i = deptosArchivo.findIndex(d => normDepto(d.nombre) === n);
+  if (i < 0) i = deptosArchivo.findIndex(d => n.includes(normDepto(d.nombre)) || normDepto(d.nombre).includes(n));
+  if (i >= 0) elegirDepto(i, true);
+}
+
 function aceptarNombreBar() {
   const nombre = $("nombre-bar").value.trim();
+  if (deptosArchivo.length > 1 && !deptoElegido) { $("modal-error").textContent = "Elegí de qué bar son las horas"; return; }
   if (!nombre) { $("modal-error").textContent = "Escribí el nombre del bar para continuar"; $("nombre-bar").focus(); return; }
   nombreBar = nombre;
   $("modal").classList.remove("abierto");
   const f = archivoPendiente; archivoPendiente = null;
   leerArchivo(f);
 }
+$("modal-deptos-lista").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { elegirDepto(Number(b.dataset.i)); $("nombre-bar").focus(); } });
 function cancelarNombreBar() {
   archivoPendiente = null; $("archivo").value = "";
   $("modal").classList.remove("abierto");
 }
 $("modal-aceptar").addEventListener("click", aceptarNombreBar);
 $("modal-cancelar").addEventListener("click", cancelarNombreBar);
-$("nombre-bar").addEventListener("input", () => $("modal-error").textContent = "");
+$("nombre-bar").addEventListener("input", () => { $("modal-error").textContent = ""; nombreEscrito(); });
 $("nombre-bar").addEventListener("keydown", (e) => {
   if (e.key === "Enter") aceptarNombreBar();
   if (e.key === "Escape") cancelarNombreBar();

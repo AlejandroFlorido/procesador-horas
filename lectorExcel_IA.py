@@ -37,9 +37,14 @@ COLUMNAS_TABLA = {
     "apellido": ("last name", "apellido"),
     "fecha": ("date", "fecha"),
     "hora": ("time", "hora", "tiempo"),
+    "departamento": ("department", "departamento"),
 }
-# Si no aparece la fila de títulos, se asume el orden del reporte: Nombre, Apellido, ID, Fecha, Hora
-COLUMNAS_POR_DEFECTO = {"nombre": 0, "apellido": 1, "id": 2, "fecha": 3, "hora": 4}
+# Si no aparece la fila de títulos, se prueba el orden del reporte:
+# Nombre, Apellido, ID, Departamento, Fecha, Hora (y, por las dudas, sin Departamento)
+ORDENES_POR_DEFECTO = [
+    {"nombre": 0, "apellido": 1, "id": 2, "departamento": 3, "fecha": 4, "hora": 5},
+    {"nombre": 0, "apellido": 1, "id": 2, "fecha": 3, "hora": 4},
+]
 
 
 def _filas_crudas(ruta):
@@ -64,8 +69,8 @@ def _buscar_cabecera(filas):
     """
     Si el archivo es una tabla con columnas (formato nuevo), devuelve (fila_cabecera, {campo: columna}).
     La fila de títulos puede estar en cualquier lugar (el reporte a veces sale ordenado y queda en el medio).
-    Si no hay títulos pero las filas tienen la forma Nombre, Apellido, ID, AAAA-MM-DD, HH:MM,
-    devuelve (-1, COLUMNAS_POR_DEFECTO). Cualquier otra columna del reporte se ignora.
+    Si no hay títulos pero las filas tienen la forma Nombre, Apellido, ID, Departamento, AAAA-MM-DD, HH:MM
+    (o sin Departamento), devuelve (-1, ese orden de columnas).
     """
     for n, fila in enumerate(filas):
         celdas = [c.strip().lower() for c in fila]
@@ -77,12 +82,20 @@ def _buscar_cabecera(filas):
                     break
         if {"id", "fecha", "hora"} <= cols.keys():
             return n, cols
-    c = COLUMNAS_POR_DEFECTO
-    patron = sum(1 for f in filas if len(f) > c["hora"] and re.match(r"\d{4}-\d{2}-\d{2}", f[c["fecha"]].strip())
-                 and re.match(r"\d{1,2}:\d{2}", f[c["hora"]].strip()))
-    if patron and patron >= len([f for f in filas if any(c.strip() for c in f)]) / 2:
-        return -1, dict(COLUMNAS_POR_DEFECTO)
+    no_vacias = len([f for f in filas if any(x.strip() for x in f)])
+    for c in ORDENES_POR_DEFECTO:
+        patron = sum(1 for f in filas if len(f) > c["hora"] and re.match(r"\d{4}-\d{2}-\d{2}", f[c["fecha"]].strip())
+                     and re.match(r"\d{1,2}:\d{2}", f[c["hora"]].strip()))
+        if patron and patron >= no_vacias / 2:
+            return -1, dict(c)
     return None, None
+
+
+def normalizar_depto(txt):
+    """'Policastro ' / 'POLICASTRO' / 'Policastró' -> 'POLICASTRO', para comparar departamentos."""
+    import unicodedata
+    t = unicodedata.normalize("NFD", str(txt or "")).encode("ascii", "ignore").decode()
+    return " ".join(t.upper().split())
 
 
 def _limpio(txt):
@@ -93,7 +106,7 @@ def _limpio(txt):
 def leer_lineas(ruta):
     """
     Devuelve una lista con una entrada por fichada:
-      - formato nuevo (tabla con columnas Nombre, Apellido, ID, Fecha, Tiempo; otras columnas se ignoran):
+      - formato nuevo (tabla con columnas Nombre, Apellido, ID, Departamento, Fecha, Tiempo):
         dict ya interpretado, o ("error", nro_linea, texto) si la fila no se pudo leer;
       - formato viejo ('74 Nicolas Aguirre 22-oct.-2026 16:05): texto de la línea.
     Las líneas de encabezado del formato nuevo ("Transaction", "Export Time: ...") se ignoran.
@@ -121,6 +134,7 @@ def leer_lineas(ruta):
                 "id": int(id_txt) if id_txt.isdigit() else id_txt,
                 "nombre": _limpio(celda("nombre")),
                 "apellido": _limpio(celda("apellido").strip("-")),
+                "departamento": _limpio(celda("departamento")),
                 "fecha": fecha, "hora": hora, "dt": datetime.combine(fecha, hora),
             })
         except Exception:
@@ -282,14 +296,33 @@ def procesar_empleado(marcas):
     return filas
 
 
-def procesar(lineas):
-    """Devuelve (DataFrame con todas las filas procesadas, lista de líneas que no se pudieron leer)."""
+def departamentos(lineas):
+    """Departamentos que trae el archivo: [{"nombre", "marcas", "empleados"}], de más marcas a menos."""
+    conteo = {}
+    for m in lineas:
+        if isinstance(m, dict) and m.get("departamento"):
+            d = conteo.setdefault(normalizar_depto(m["departamento"]),
+                                  {"nombre": m["departamento"], "marcas": 0, "ids": set()})
+            d["marcas"] += 1
+            d["ids"].add(m["id"])
+    return sorted(({"nombre": d["nombre"], "marcas": d["marcas"], "empleados": len(d["ids"])}
+                   for d in conteo.values()), key=lambda d: -d["marcas"])
+
+
+def procesar(lineas, departamento=None):
+    """
+    Devuelve (DataFrame con todas las filas procesadas, lista de líneas que no se pudieron leer).
+    Con departamento, solo se toman las fichadas de ese departamento y el resto se ignora.
+    """
     marcas_por_id, orden, invalidas = {}, [], []
+    filtro = normalizar_depto(departamento) if departamento else None
     for n, linea in enumerate(lineas, start=1):
         if isinstance(linea, tuple):          # fila del formato nuevo que no se pudo leer
             invalidas.append((linea[1], linea[2]))
             continue
         if isinstance(linea, dict):           # fila del formato nuevo ya interpretada
+            if filtro and normalizar_depto(linea.get("departamento")) != filtro:
+                continue                      # otro departamento: se ignora
             m = linea
         else:
             if not linea.strip():
